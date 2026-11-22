@@ -103,3 +103,27 @@ export const VerifyRecoveryLinkLimiter = createRateLimiter({
   limit: 5,
   keyPrefix: "rl:recovery-link-verify",
 });
+
+export const GetLinkedAccountsLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  keyPrefix: "rl:get-linked-accounts",
+});
+
+export const LinkAccountLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  keyPrefix: "rl:get-linked-accounts",
+});
+
+export const LinkLocalAccountLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  keyPrefix: "rl:get-linked-accounts",
+});
+
+export const UnLinkAccountLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  keyPrefix: "rl:get-linked-accounts",
+});

@@ -107,5 +107,32 @@ export const backupCodeSchema = z.object({
     backupCode: z.string().min(8),
 });
 
+export const linkProviderSchema = z.object({
+    params:
+         z.object({ 
+            provider: z.enum(["google", "github"]) 
+        }),
+    body: z
+        .object({ 
+            token: z.string().min(1).max(4096) 
+        }).strict(),
+});
+
+export const linkLocalSchema = z.object({
+    body: z
+        .object({
+            password: z
+                .string()
+                .min(8)
+                .max(72) // bcrypt ignores bytes beyond 72
+                .refine((p) => Buffer.byteLength(p, 'utf8') <= 72, 'Password too long'),
+        })
+        .strict(),
+});
+
+export const unlinkSchema = z.object({
+    params: z.object({ accountId: z.string().uuid() }),
+});
+
 export type RegisterBody = z.infer<typeof registerSchema>['body'];
 export type LoginBody = z.infer<typeof loginSchema>['body'];

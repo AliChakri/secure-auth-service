@@ -1,29 +1,25 @@
-import type { Request, Response, NextFunction } from 'express';
+import type { Request, Response } from 'express';
 import { and, eq, sql } from 'drizzle-orm';
 import bcrypt from 'bcrypt';
 
 import { db } from '../database/index.js';
-import { AppError } from '../utils/AppError.js'; // adjust path
+import { AppError } from '../utils/AppError.js';
 import { users } from '../database/schema/users.schema.js';
 import { authAccounts } from '../database/schema/index.js';
 import { verifyGoogleToken } from '../utils/google-verify.js';
+// import { verifyProviderToken, type LinkableProvider } from '../auth/providers.js';
 
-const pgErrorCode = (err: unknown): string | undefined => {
-    const e = err as { code?: string; cause?: { code?: string } };
-    return e?.code ?? e?.cause?.code;
-};
+const BCRYPT_ROUNDS = Math.max(Number(process.env.BCRYPT_ROUNDS) || 12, 12);
 
-// GET /accounts — list the user's linked login methods
-export const getLinkedAccounts = async (
-    req: Request,
-    res: Response,
-    next: NextFunction
-): Promise<void> => {
-    const userId = req.user?._id || req.user?.id; 
 
-    if (!userId) {
-        return next(new AppError('Not authenticated', 401));
-    }
+// GET /accounts
+export const getLinkedAccounts = async (req: Request, res: Response) => {
+
+    const userId = req.user?.id|| req.user?._id;
+
+        if (!userId) {
+            throw new AppError('User not found', 404);
+        }
 
     const accounts = await db
         .select({
@@ -35,162 +31,112 @@ export const getLinkedAccounts = async (
         .where(eq(authAccounts.userId, userId))
         .orderBy(authAccounts.createdAt);
 
-    res.status(200).json({
-        status: 'success',
-        data: accounts,
-    });
+    res.status(200).json({ status: 'success', data: accounts });
 };
 
-// POST /accounts/link/google — link a Google account to the logged-in user
-export const linkGoogleAccount = async (
-    req: Request,
-    res: Response,
-    next: NextFunction
-): Promise<void> => {
-    const userId = req.user?._id || req.user?.id; 
-    const { idToken } = req.body;
+// POST /accounts/link/:provider   body: { token }
+export const linkProviderAccount = async (req: Request, res: Response) => {
+    const userId = req.user?.id|| req.user?._id;
+    const provider = req.params.provider;
+    const { token } = req.body as { token: string };
 
-    if (!userId) {
-        return next(new AppError('Not authenticated', 401));
-    }
+    if (token !== 'google')
+        throw new AppError('Invalid Provider', 400);
 
-    if (!idToken) {
-        return next(new AppError('Google Token is required', 400));
-    }
+    // Network call happens before opening a transaction
+    const providerUserId = await verifyGoogleToken(token);
 
-    const payload = await verifyGoogleToken(idToken);
-    const { sub } = payload;
+    await db.transaction(async (tx) => {
+        // Locking user's row so concurrent link/unlink requests run one at a time
+        const [user] = await tx
+            .select({ id: users.id })
+            .from(users)
+            .where(eq(users.id, userId))
+            .for('update');
 
-    // Is this Google identity already linked to someone?
-    const [identityOwner] = await db
-        .select({ userId: authAccounts.userId })
-        .from(authAccounts)
-        .where(
-            and(
-                eq(authAccounts.provider, 'google'),
-                eq(authAccounts.providerUserId, sub)
-            )
-        )
-        .limit(1);
+        if (!user) {
+            throw new AppError('User not found', 404);
+        }
 
-    if (identityOwner) {
-        return next(
-            new AppError(
-                identityOwner.userId === userId
-                    ? 'Google account is already linked to your account'
-                    : 'This Google account is already linked to another user',
-                409
-            )
-        );
-    }
-
-    try {
-        await db.transaction(async (tx) => {
-            // Serialize link/unlink operations for this user
-            await tx
-                .select({ id: users.id })
-                .from(users)
-                .where(eq(users.id, userId))
-                .for('update');
-
-            // One Google account per user
-            const [existingGoogle] = await tx
-                .select({ id: authAccounts.id })
-                .from(authAccounts)
-                .where(
-                    and(
-                        eq(authAccounts.userId, userId),
-                        eq(authAccounts.provider, 'google')
-                    )
+        const [existing] = await tx
+            .select({ id: authAccounts.id })
+            .from(authAccounts)
+            .where(
+                and(
+                    eq(authAccounts.userId, userId),
+                    eq(authAccounts.provider, provider)
                 )
-                .limit(1);
+            )
+            .limit(1);
 
-            if (existingGoogle) {
-                throw new AppError(
-                    'A Google account is already linked. Unlink it first.',
-                    409
-                );
-            }
-
-            await tx.insert(authAccounts).values({
-                userId,
-                provider: 'google',
-                providerUserId: sub,
-            });
-        });
-    } catch (err) {
-        // Race: identity was linked between the pre-check and the insert
-        if (pgErrorCode(err) === '23505') {
-            return next(
-                new AppError('This Google account is already linked to a user', 409)
+        if (existing) {
+            throw new AppError(
+                `A ${provider} account is already linked. Unlink it first.`,
+                409
             );
         }
-        throw err; // AppError / unexpected → global error handler
-    }
+
+        // If this identity belongs to anyone (including a race with another user),
+        // the unique index makes the insert a no-op and nothing is returned.
+        const inserted = await tx
+            .insert(authAccounts)
+            .values({ userId, provider, providerUserId })
+            .onConflictDoNothing()
+            .returning({ id: authAccounts.id });
+
+        if (inserted.length === 0) {
+            // Generic on purpose: don't reveal whether the identity is registered
+            throw new AppError('This account cannot be linked', 409);
+        }
+    });
 
     res.status(201).json({
         status: 'success',
-        message: 'Google account linked successfully',
+        message: `${provider} account linked successfully`,
     });
 };
 
-// POST /accounts/link/local — add password login to an OAuth-only user
-export const linkLocalAccount = async (
-    req: Request,
-    res: Response,
-    next: NextFunction
-): Promise<void> => {
-    const userId = req.user?._id || req.user?.id; 
-    const { password } = req.body;
+// POST /accounts/link/local   body: { password }
+export const linkLocalAccount = async (req: Request, res: Response) => {
+    const userId = req.user?.id|| req.user?._id;
+    const { password } = req.body as { password: string };
 
-    if (!userId) {
-        return next(new AppError('Not authenticated', 401));
-    }
+    // Hash outside the transaction so the row lock isn't held during bcrypt
+    const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
 
-    if (!password) {
-        return next(new AppError('Password is required', 400));
-    }
+    await db.transaction(async (tx) => {
+        const [user] = await tx
+            .select({ id: users.id, passwordHash: users.passwordHash })
+            .from(users)
+            .where(eq(users.id, userId))
+            .for('update');
 
-    // Hash outside the transaction so we don't hold the row lock during bcrypt
-    const passwordHash = await bcrypt.hash(password, Number(!process.env.BCRYPT_ROUNDS));
-
-    try {
-        await db.transaction(async (tx) => {
-            const [user] = await tx
-                .select({ id: users.id, passwordHash: users.passwordHash })
-                .from(users)
-                .where(eq(users.id, userId))
-                .for('update');
-
-            if (!user) {
-                throw new AppError('User not found', 404);
-            }
-
-            if (user.passwordHash) {
-                throw new AppError(
-                    'Password login is already set up. Use change password instead.',
-                    409
-                );
-            }
-
-            await tx
-                .update(users)
-                .set({ passwordHash, updatedAt: sql`now()` })
-                .where(eq(users.id, userId));
-
-            await tx.insert(authAccounts).values({
-                userId,
-                provider: 'local',
-                providerUserId: null,
-            });
-        });
-    } catch (err) {
-        // auth_one_local_per_user
-        if (pgErrorCode(err) === '23505') {
-            return next(new AppError('Password login is already set up', 409));
+        if (!user) {
+            throw new AppError('User not found', 404);
         }
-        throw err;
-    }
+
+        if (user.passwordHash) {
+            throw new AppError(
+                'Password login is already set up. Use change password instead.',
+                409
+            );
+        }
+
+        await tx
+            .update(users)
+            .set({ passwordHash, updatedAt: sql`now()` })
+            .where(eq(users.id, userId));
+
+        const inserted = await tx
+            .insert(authAccounts)
+            .values({ userId, provider: 'local', providerUserId: null })
+            .onConflictDoNothing()
+            .returning({ id: authAccounts.id });
+
+        if (inserted.length === 0) {
+            throw new AppError('Password login is already set up', 409);
+        }
+    });
 
     res.status(201).json({
         status: 'success',
@@ -198,27 +144,23 @@ export const linkLocalAccount = async (
     });
 };
 
-// DELETE /accounts/:accountId — unlink a login method
-export const unlinkAccount = async (
-    req: Request,
-    res: Response,
-    next: NextFunction
-): Promise<void> => {
-    const userId = req.user?._id || req.user?.id; 
+// DELETE /accounts/:accountId
+export const unlinkAccount = async (req: Request, res: Response) => {
+    const userId = req.user?.id|| req.user?._id;
     const { accountId } = req.params;
 
-    if (!userId) {
-        return next(new AppError('Not authenticated', 401));
-    }
-
     await db.transaction(async (tx) => {
-        // Lock the user row so two concurrent unlinks can't both pass the
-        // "last method" check and lock the user out.
-        await tx
+        // Lock the user row: without it, two concurrent unlinks could both
+        // pass the "last method" check below and leave the user with no login.
+        const [user] = await tx
             .select({ id: users.id })
             .from(users)
             .where(eq(users.id, userId))
             .for('update');
+
+        if (!user) {
+            throw new AppError('User not found', 404);
+        }
 
         const accounts = await tx
             .select({ id: authAccounts.id, provider: authAccounts.provider })
