@@ -110,7 +110,7 @@ export const backupCodeSchema = z.object({
 export const linkProviderSchema = z.object({
     params:
          z.object({ 
-            provider: z.enum(["google", "github"]) 
+            provider: z.enum(["google", "github", "local"]) 
         }),
     body: z
         .object({ 

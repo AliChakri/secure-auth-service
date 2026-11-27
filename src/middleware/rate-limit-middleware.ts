@@ -124,6 +124,6 @@ export const LinkLocalAccountLimiter = createRateLimiter({
 
 export const UnLinkAccountLimiter = createRateLimiter({
   windowMs: 15 * 60 * 1000,
-  limit: 5,
+  limit: 3,
   keyPrefix: "rl:get-linked-accounts",
 });

@@ -1,20 +1,16 @@
 import type { Request, Response } from 'express';
 import { and, eq, sql } from 'drizzle-orm';
-import bcrypt from 'bcrypt';
+import bcrypt from 'bcryptjs';
 
 import { db } from '../database/index.js';
 import { AppError } from '../utils/AppError.js';
 import { users } from '../database/schema/users.schema.js';
 import { authAccounts } from '../database/schema/index.js';
 import { verifyGoogleToken } from '../utils/google-verify.js';
-// import { verifyProviderToken, type LinkableProvider } from '../auth/providers.js';
 
 const BCRYPT_ROUNDS = Math.max(Number(process.env.BCRYPT_ROUNDS) || 12, 12);
 
-
-// GET /accounts
 export const getLinkedAccounts = async (req: Request, res: Response) => {
-
     const userId = req.user?.id|| req.user?._id;
 
         if (!userId) {
@@ -34,20 +30,30 @@ export const getLinkedAccounts = async (req: Request, res: Response) => {
     res.status(200).json({ status: 'success', data: accounts });
 };
 
-// POST /accounts/link/:provider   body: { token }
 export const linkProviderAccount = async (req: Request, res: Response) => {
-    const userId = req.user?.id|| req.user?._id;
-    const provider = req.params.provider;
-    const { token } = req.body as { token: string };
+    const userId = req.user?.id;
+    const { provider } = req.params;
+    const { token } = req.body;    
 
-    if (token !== 'google')
-        throw new AppError('Invalid Provider', 400);
+    if (!userId) {
+        throw new AppError('Unauthorized', 401);
+    }
 
-    // Network call happens before opening a transaction
-    const providerUserId = await verifyGoogleToken(token);
+    if (provider !== 'google') {
+        throw new AppError('Unsupported provider', 400);
+    }
+
+    // Verify before opening the transaction.
+    const payload = await verifyGoogleToken(token);
+
+    if (!payload.sub) {
+        throw new AppError('Invalid Google identity', 401);
+    }
+
+    const providerUserId = payload.sub;
 
     await db.transaction(async (tx) => {
-        // Locking user's row so concurrent link/unlink requests run one at a time
+        // Lock authenticated user's row.
         const [user] = await tx
             .select({ id: users.id })
             .from(users)
@@ -58,6 +64,7 @@ export const linkProviderAccount = async (req: Request, res: Response) => {
             throw new AppError('User not found', 404);
         }
 
+        // Check whether this provider is already linked.
         const [existing] = await tx
             .select({ id: authAccounts.id })
             .from(authAccounts)
@@ -70,22 +77,21 @@ export const linkProviderAccount = async (req: Request, res: Response) => {
             .limit(1);
 
         if (existing) {
-            throw new AppError(
-                `A ${provider} account is already linked. Unlink it first.`,
-                409
-            );
+            throw new AppError('Provider already linked', 409);
         }
 
-        // If this identity belongs to anyone (including a race with another user),
-        // the unique index makes the insert a no-op and nothing is returned.
+        // Database unique constraints handle concurrent conflicts.
         const inserted = await tx
             .insert(authAccounts)
-            .values({ userId, provider, providerUserId })
+            .values({
+                userId,
+                provider,
+                providerUserId
+            })
             .onConflictDoNothing()
             .returning({ id: authAccounts.id });
 
         if (inserted.length === 0) {
-            // Generic on purpose: don't reveal whether the identity is registered
             throw new AppError('This account cannot be linked', 409);
         }
     });
