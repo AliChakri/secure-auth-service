@@ -4,7 +4,6 @@ import { db } from "../database/index.js";
 import { users } from "../database/schema/users.schema.js";
 import { authAccounts } from "../database/schema/auth/auth-accounts.schema.js";
 import { isBlacklisted } from "../services/blacklist-service.js";
-import { catchAsync } from "../utils/catchAsync.js";
 import { NextFunction, Request, Response } from "express";
 import { AppError } from "../utils/AppError.js";
 
@@ -12,7 +11,7 @@ interface AccessTokenPayload extends jwt.JwtPayload {
     id: string;
 }
 
-export const protect = catchAsync(async (
+export const protect = async (
     req: Request,
     res: Response,
     next: NextFunction,
@@ -71,4 +70,4 @@ export const protect = catchAsync(async (
         }
         return next(new AppError('Invalid token. Access denied.', 401));
     }
-});
+};
